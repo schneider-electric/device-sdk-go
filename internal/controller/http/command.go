@@ -1,6 +1,7 @@
 // -*- Mode: Go; indent-tabs-mode: t -*-
 //
 // Copyright (C) 2020-2023 IOTech Ltd
+// Copyright (C) 2025 Schneider Electric
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -44,7 +45,24 @@ func (c *RestController) GetCommand(e echo.Context) error {
 		regexCmd = false
 	}
 
-	event, err := application.GetCommand(ctx, deviceName, commandName, queryParams, regexCmd, c.dic)
+	events, err := application.GetCommands(ctx, deviceName, []string{commandName}, queryParams, regexCmd, c.dic)
+
+	if err != nil {
+		return c.sendEdgexError(w, r, err, common.ApiDeviceNameCommandNameRoute)
+	}
+
+	if len(events) != 1 {
+		var err errors.EdgeX
+		if len(events) == 0 {
+			err = errors.NewCommonEdgeX(errors.KindServerError, "Trying to read empty list of commands", nil)
+		} else {
+			err = errors.NewCommonEdgeX(errors.KindServerError, "Trying to get more than one command", nil)
+		}
+		return c.sendEdgexError(w, r, err, common.ApiDeviceNameCommandNameRoute)
+	}
+
+	event, err := events[0].Event, events[0].Error
+
 	if err != nil {
 		return c.sendEdgexError(w, r, err, common.ApiDeviceNameCommandNameRoute)
 	}

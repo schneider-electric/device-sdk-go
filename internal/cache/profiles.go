@@ -241,7 +241,7 @@ func (p *profileCache) ResourceOperation(profileName string, resourceName string
 		}
 	}
 
-	errMsg := fmt.Sprintf("failed to find ResourceOpertaion with DeviceResource %s in Profile %s", resourceName, profileName)
+	errMsg := fmt.Sprintf("failed to find ResourceOperation with DeviceResource %s in Profile %s", resourceName, profileName)
 	return models.ResourceOperation{}, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
 }
 

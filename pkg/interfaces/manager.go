@@ -12,4 +12,6 @@ type AutoEventManager interface {
 	RestartForDevice(name string)
 	// StopForDevice stops all the AutoEvents of the specific device
 	StopForDevice(name string)
+	// Stop stops all the AutoEvents
+	Stop()
 }

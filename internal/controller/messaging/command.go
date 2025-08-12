@@ -1,5 +1,6 @@
 //
 // Copyright (C) 2022-2025 IOTech Ltd
+// Copyright (C) 2025 Schneider Electric
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -114,8 +115,9 @@ func getCommand(ctx context.Context, msgEnvelope types.MessageEnvelope, response
 
 	// TODO: fix properly in EdgeX 3.0
 	ctx = context.WithValue(ctx, common.CorrelationHeader, msgEnvelope.CorrelationID) // nolint: staticcheck
-	event, edgexErr := application.GetCommand(ctx, deviceName, commandName, rawQuery, reserved[common.RegexCommand], dic)
-	if edgexErr != nil {
+	events, edgexErr := application.GetCommands(ctx, deviceName, []string{commandName}, rawQuery, reserved[common.RegexCommand], dic)
+
+	if edgexErr != nil || len(events) == 1 && events[0].Error != nil {
 		lc.Errorf("Failed to process get device command %s for device %s: %s", commandName, deviceName, edgexErr.Error())
 		responseEnvelope = types.NewMessageEnvelopeWithError(msgEnvelope.RequestID, edgexErr.Error())
 		err := messageBus.Publish(responseEnvelope, responseTopic)
@@ -124,6 +126,13 @@ func getCommand(ctx context.Context, msgEnvelope types.MessageEnvelope, response
 		}
 		return
 	}
+
+	if len(events) != 1 {
+		lc.Errorf("Trying to get more than one command")
+		return
+	}
+
+	event := events[0].Event
 
 	var err error
 	var encoding string

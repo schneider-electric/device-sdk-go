@@ -1,6 +1,7 @@
 // -*- Mode: Go; indent-tabs-mode: t -*-
 //
 // Copyright (C) 2020-2025 IOTech Ltd
+// Copyright (C) 2025 Schneider Electric
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,13 +36,15 @@ import (
 	"github.com/edgexfoundry/go-mod-core-contracts/v4/models"
 )
 
-func GetCommand(ctx context.Context, deviceName string, commandName string, queryParams string, regexCmd bool, dic *di.Container) (res *dtos.Event, err errors.EdgeX) {
+func GetCommands(ctx context.Context, deviceName string, commandNames []string, queryParams string, regexCmd bool, dic *di.Container) ([]sdkCommon.EventResult, errors.EdgeX) {
 	if deviceName == "" {
 		return nil, errors.NewCommonEdgeX(errors.KindContractInvalid, "device name is empty", nil)
 	}
-	if commandName == "" {
+
+	if len(commandNames) == 0 {
 		return nil, errors.NewCommonEdgeX(errors.KindContractInvalid, "command is empty", nil)
 	}
+	var err error
 	var device models.Device
 	defer func() {
 		if err != nil {
@@ -55,24 +59,72 @@ func GetCommand(ctx context.Context, deviceName string, commandName string, quer
 		return nil, errors.NewCommonEdgeXWrapper(err)
 	}
 
-	_, cmdExist := cache.Profiles().DeviceCommand(device.ProfileName, commandName)
-	if cmdExist {
-		res, err = readDeviceCommand(device, commandName, queryParams, dic)
-	} else if regexCmd {
-		res, err = readDeviceResourcesRegex(device, commandName, queryParams, dic)
-	} else {
-		res, err = readDeviceResource(device, commandName, queryParams, dic)
+	reqs, commands, events := buildRequestsAndEvents(device, commandNames, queryParams, regexCmd, dic)
+	if len(reqs) == 0 {
+		// Compatibility with getting one command only
+		if len(events) == 1 && events[0].Error != nil {
+			return nil, events[0].Error
+		}
+		errMsg := fmt.Sprintf("No valid command found in Device %s", deviceName)
+		return nil, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
 	}
+
+	reqEvents, err := executeRequests(device, commands, reqs, dic)
 
 	if err != nil {
 		return nil, errors.NewCommonEdgeXWrapper(err)
 	}
 
+	populateEventResultsFromRequestEvents(reqEvents, commandNames, dic, events)
+
 	lc := bootstrapContainer.LoggingClientFrom(dic.Get)
-	lc.Debugf("GET Device Command successfully. Device: %s, Source: %s, %s: %s", deviceName, commandName, common.CorrelationHeader, utils.FromContext(ctx, common.CorrelationHeader))
+	lc.Debugf("GET Device Commands successfully. Device: %s, Source: %+v, %s: %s", deviceName, commandNames, common.CorrelationHeader, utils.FromContext(ctx, common.CorrelationHeader))
 
 	cache.Devices().SetLastConnectedByName(deviceName)
-	return res, nil
+	return events, nil
+}
+
+// Helper to reduce complexity in GetCommands
+func buildRequestsAndEvents(device models.Device, commandNames []string, queryParams string, regexCmd bool, dic *di.Container) ([]sdkModels.CommandRequest, map[string]resourceNameSet, []sdkCommon.EventResult) {
+	events := make([]sdkCommon.EventResult, len(commandNames))
+	commands := make(map[string]resourceNameSet, len(commandNames))
+	reqs := make([]sdkModels.CommandRequest, 0)
+	for i, commandName := range commandNames {
+		if commandName == "" {
+			events[i] = sdkCommon.NewEventError(
+				errors.NewCommonEdgeX(errors.KindContractInvalid, "command is empty", nil),
+			)
+		} else {
+			commandReqs, resourceNames, err := buildRequestDevice(device, commandName, queryParams, regexCmd, dic)
+			if err != nil {
+				events[i] = sdkCommon.NewEventError(err)
+			} else {
+				reqs = append(reqs, commandReqs...)
+				commands[commandName] = resourceNames
+			}
+		}
+	}
+	return reqs, commands, events
+}
+
+func populateEventResultsFromRequestEvents(reqEvents map[string]*dtos.Event, commandNames []string, dic *di.Container, events []sdkCommon.EventResult) {
+	lc := bootstrapContainer.LoggingClientFrom(dic.Get)
+	for sourceName, reqEvent := range reqEvents {
+		searchIndex := 0
+		found := false
+		for {
+			commandIndexAfterSearchIndex := slices.Index(commandNames[searchIndex:], sourceName)
+			if commandIndexAfterSearchIndex < 0 {
+				if !found {
+					lc.Warnf("Failed to find CommandValue source in command names. source = %s; commands = %+v", sourceName, commandNames)
+				}
+				break
+			}
+			found = true
+			events[searchIndex+commandIndexAfterSearchIndex] = sdkCommon.NewEventResult(reqEvent)
+			searchIndex += commandIndexAfterSearchIndex + 1
+		}
+	}
 }
 
 func SetCommand(ctx context.Context, deviceName string, commandName string, queryParams string, requests map[string]any, dic *di.Container) (event *dtos.Event, err errors.EdgeX) {
@@ -114,7 +166,89 @@ func SetCommand(ctx context.Context, deviceName string, commandName string, quer
 	return event, nil
 }
 
-func readDeviceResource(device models.Device, resourceName string, attributes string, dic *di.Container) (*dtos.Event, errors.EdgeX) {
+func executeRequests(device models.Device, commands map[string]resourceNameSet, reqs []sdkModels.CommandRequest, dic *di.Container) (map[string]*dtos.Event, errors.EdgeX) {
+	// execute protocol-specific read operation
+	driver := container.ProtocolDriverFrom(dic.Get)
+
+	results, err := driver.HandleReadCommands(device.Name, device.Protocols, reqs)
+	if err != nil {
+		commandNames := make([]string, 0, len(commands))
+		for name := range commands {
+			commandNames = append(commandNames, name)
+		}
+		errMsg := fmt.Sprintf("error reading DeviceResources %+v for %s", commandNames, device.Name)
+		return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, err)
+	}
+
+	// convert CommandValue to Event
+	events := make(map[string]*dtos.Event, len(commands))
+
+	configuration := container.ConfigurationFrom(dic.Get)
+	for commandName, resourceNames := range commands {
+		commandResult := make([]*sdkModels.CommandValue, 0, resourceNames.Size())
+		for _, result := range results {
+			if result != nil && resourceNames.Contains(result.DeviceResourceName) {
+				commandResult = append(commandResult, result)
+			}
+		}
+
+		event, err := transformer.CommandValuesToEventDTO(commandResult, device.Name, commandName, configuration.Device.DataTransform, dic)
+		if err != nil {
+			return nil, errors.NewCommonEdgeX(errors.KindServerError, "failed to convert CommandValue to Event", err)
+		}
+		events[commandName] = event
+	}
+
+	return events, nil
+}
+
+func buildRequestDevice(device models.Device, commandName string, queryParams string, regexCmd bool, dic *di.Container) ([]sdkModels.CommandRequest, resourceNameSet, errors.EdgeX) {
+	_, cmdExist := cache.Profiles().DeviceCommand(device.ProfileName, commandName)
+	if cmdExist {
+		commandReqs, resourceNames, err := buildRequestDeviceCommand(device, commandName, queryParams, dic)
+		if err != nil {
+			return nil, nil, errors.NewCommonEdgeXWrapper(err)
+		}
+
+		if len(commandReqs) == 0 {
+			return nil, nil, errors.NewCommonEdgeX(
+				errors.KindEntityDoesNotExist,
+				fmt.Sprintf("Command not found : %s", commandName),
+				nil,
+			)
+		}
+
+		return commandReqs, resourceNames, nil
+	}
+
+	if regexCmd {
+		regexpReqs, resourceNames, err := buildRequestDeviceResourcesRegex(device, commandName, queryParams, dic)
+		if err != nil {
+			return nil, nil, errors.NewCommonEdgeXWrapper(err)
+		}
+
+		if len(regexpReqs) == 0 {
+			return nil, nil, errors.NewCommonEdgeX(
+				errors.KindEntityDoesNotExist,
+				fmt.Sprintf("Resource regex not found : %s", commandName),
+				nil,
+			)
+		}
+
+		return regexpReqs, resourceNames, nil
+	}
+
+	resourceReq, err := buildRequestDeviceResource(device, commandName, queryParams, dic)
+	if err != nil {
+		return nil, nil, errors.NewCommonEdgeXWrapper(err)
+	}
+
+	reqs := []sdkModels.CommandRequest{*resourceReq}
+	commandNames := newSingletonResourceNameSet(commandName)
+	return reqs, commandNames, nil
+}
+
+func buildRequestDeviceResource(device models.Device, resourceName string, attributes string, dic *di.Container) (*sdkModels.CommandRequest, errors.EdgeX) {
 	dr, ok := cache.Profiles().DeviceResource(device.ProfileName, resourceName)
 	if !ok {
 		errMsg := fmt.Sprintf("DeviceResource %s not found", resourceName)
@@ -126,53 +260,39 @@ func readDeviceResource(device models.Device, resourceName string, attributes st
 		return nil, errors.NewCommonEdgeX(errors.KindNotAllowed, errMsg, nil)
 	}
 
-	var req sdkModels.CommandRequest
-	var reqs []sdkModels.CommandRequest
+	req := sdkModels.CommandRequest{
+		DeviceResourceName: dr.Name,
+		Attributes:         dr.Attributes,
+		Type:               dr.Properties.ValueType,
+	}
 
 	// prepare CommandRequest
-	req.DeviceResourceName = dr.Name
-	req.Attributes = dr.Attributes
 	if attributes != "" {
-		if len(req.Attributes) <= 0 {
+		if len(req.Attributes) == 0 {
 			req.Attributes = make(map[string]interface{})
 		}
 		req.Attributes[sdkCommon.URLRawQuery] = attributes
 	}
-	req.Type = dr.Properties.ValueType
-	reqs = append(reqs, req)
 
-	// execute protocol-specific read operation
-	driver := container.ProtocolDriverFrom(dic.Get)
-	results, err := driver.HandleReadCommands(device.Name, device.Protocols, reqs)
-	if err != nil {
-		errMsg := fmt.Sprintf("error reading DeviceResource %s for %s", dr.Name, device.Name)
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, err)
-	}
-
-	// convert CommandValue to Event
-	configuration := container.ConfigurationFrom(dic.Get)
-	event, err := transformer.CommandValuesToEventDTO(results, device.Name, dr.Name, configuration.Device.DataTransform, dic)
-	if err != nil {
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, "failed to convert CommandValue to Event", err)
-	}
-
-	return event, nil
+	return &req, nil
 }
 
-func readDeviceResourcesRegex(device models.Device, regexResourceName string, attributes string, dic *di.Container) (*dtos.Event, errors.EdgeX) {
+func buildRequestDeviceResourcesRegex(device models.Device, regexResourceName string, attributes string, dic *di.Container) ([]sdkModels.CommandRequest, resourceNameSet, errors.EdgeX) {
 	regex, err := regexp.CompilePOSIX(regexResourceName)
 	if err != nil {
-		return nil, errors.NewCommonEdgeX(errors.KindContractInvalid, "failed to CompilePOSIX resource name", err)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindContractInvalid, "failed to CompilePOSIX resource name", err)
 	}
 
 	deviceResources, ok := cache.Profiles().DeviceResourcesByRegex(device.ProfileName, regex)
 	if !ok || len(deviceResources) == 0 {
 		errMsg := fmt.Sprintf("Regex DeviceResource %s not found", regexResourceName)
-		return nil, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
 	}
 
 	lc := bootstrapContainer.LoggingClientFrom(dic.Get)
-	reqs := make([]sdkModels.CommandRequest, 0)
+
+	associatedResources := newResourceNamesSet(len(deviceResources))
+	reqs := make([]sdkModels.CommandRequest, 0, len(deviceResources))
 	for _, dr := range deviceResources {
 		// check deviceResource is not write-only
 		if dr.Properties.ReadWrite == common.ReadWrite_W {
@@ -185,7 +305,7 @@ func readDeviceResourcesRegex(device models.Device, regexResourceName string, at
 		req.DeviceResourceName = dr.Name
 		req.Attributes = dr.Attributes
 		if attributes != "" {
-			if len(req.Attributes) <= 0 {
+			if len(req.Attributes) == 0 {
 				req.Attributes = make(map[string]any)
 			}
 			req.Attributes[sdkCommon.URLRawQuery] = attributes
@@ -193,64 +313,54 @@ func readDeviceResourcesRegex(device models.Device, regexResourceName string, at
 		req.Type = dr.Properties.ValueType
 
 		reqs = append(reqs, req)
+		associatedResources.Insert(dr.Name)
 	}
 
 	if len(reqs) == 0 {
 		errMsg := fmt.Sprintf("no readable resources matched with %s", regexResourceName)
-		return nil, errors.NewCommonEdgeX(errors.KindNotAllowed, errMsg, nil)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindNotAllowed, errMsg, nil)
 	}
 
-	// execute protocol-specific read operation
-	driver := container.ProtocolDriverFrom(dic.Get)
-	results, err := driver.HandleReadCommands(device.Name, device.Protocols, reqs)
-	if err != nil {
-		errMsg := fmt.Sprintf("error reading Regex DeviceResource(s) %s for %s", regexResourceName, device.Name)
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, err)
-	}
-
-	// convert CommandValue to Event
-	configuration := container.ConfigurationFrom(dic.Get)
-	event, err := transformer.CommandValuesToEventDTO(results, device.Name, regexResourceName, configuration.Device.DataTransform, dic)
-	if err != nil {
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, "failed to convert CommandValue to Event", err)
-	}
-
-	return event, nil
+	return reqs, associatedResources, nil
 }
 
-func readDeviceCommand(device models.Device, commandName string, attributes string, dic *di.Container) (*dtos.Event, errors.EdgeX) {
+func buildRequestDeviceCommand(device models.Device, commandName string, attributes string, dic *di.Container) ([]sdkModels.CommandRequest, resourceNameSet, errors.EdgeX) {
 	dc, ok := cache.Profiles().DeviceCommand(device.ProfileName, commandName)
 	if !ok {
 		errMsg := fmt.Sprintf("DeviceCommand %s not found", commandName)
-		return nil, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindEntityDoesNotExist, errMsg, nil)
 	}
 	// check deviceCommand is not write-only
 	if dc.ReadWrite == common.ReadWrite_W {
 		errMsg := fmt.Sprintf("DeviceCommand %s is marked as write-only", dc.Name)
-		return nil, errors.NewCommonEdgeX(errors.KindNotAllowed, errMsg, nil)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindNotAllowed, errMsg, nil)
 	}
 	// check ResourceOperation count does not exceed MaxCmdOps defined in configuration
 	configuration := container.ConfigurationFrom(dic.Get)
 	if len(dc.ResourceOperations) > configuration.Device.MaxCmdOps {
 		errMsg := fmt.Sprintf("GET command %s exceed device %s MaxCmdOps (%d)", dc.Name, device.Name, configuration.Device.MaxCmdOps)
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, nil)
+		return nil, nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, nil)
 	}
+
+	associatedResources := newResourceNamesSet(len(dc.ResourceOperations))
 
 	// prepare CommandRequests
 	reqs := make([]sdkModels.CommandRequest, len(dc.ResourceOperations))
 	for i, op := range dc.ResourceOperations {
 		drName := op.DeviceResource
+		associatedResources.Insert(drName)
+
 		// check the deviceResource in ResourceOperation actually exist
 		dr, ok := cache.Profiles().DeviceResource(device.ProfileName, drName)
 		if !ok {
 			errMsg := fmt.Sprintf("DeviceResource %s in GET commnd %s for %s not defined", drName, dc.Name, device.Name)
-			return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, nil)
+			return nil, nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, nil)
 		}
 
 		reqs[i].DeviceResourceName = dr.Name
 		reqs[i].Attributes = dr.Attributes
 		if attributes != "" {
-			if len(reqs[i].Attributes) <= 0 {
+			if len(reqs[i].Attributes) == 0 {
 				reqs[i].Attributes = make(map[string]interface{})
 			}
 			reqs[i].Attributes[sdkCommon.URLRawQuery] = attributes
@@ -258,21 +368,7 @@ func readDeviceCommand(device models.Device, commandName string, attributes stri
 		reqs[i].Type = dr.Properties.ValueType
 	}
 
-	// execute protocol-specific read operation
-	driver := container.ProtocolDriverFrom(dic.Get)
-	results, err := driver.HandleReadCommands(device.Name, device.Protocols, reqs)
-	if err != nil {
-		errMsg := fmt.Sprintf("error reading DeviceCommand %s for %s", dc.Name, device.Name)
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, errMsg, err)
-	}
-
-	// convert CommandValue to Event
-	event, err := transformer.CommandValuesToEventDTO(results, device.Name, dc.Name, configuration.Device.DataTransform, dic)
-	if err != nil {
-		return nil, errors.NewCommonEdgeX(errors.KindServerError, "failed to transform CommandValue to Event", err)
-	}
-
-	return event, nil
+	return reqs, associatedResources, nil
 }
 
 func writeDeviceResource(device models.Device, resourceName string, attributes string, requests map[string]any, dic *di.Container) (*dtos.Event, errors.EdgeX) {
